@@ -127,8 +127,9 @@ class DatasetPipeline:
             and now - path.stat().st_mtime >= min_age_seconds
         )
         new_videos = [video for video in videos if not self._has_completed_skill_package(video)]
-        return [
-            self.process_video(
+        results: list[PipelineResult] = []
+        for video in new_videos:
+            result = self.process_video(
                 video,
                 model_path=model_path,
                 sample_fps=sample_fps,
@@ -137,8 +138,18 @@ class DatasetPipeline:
                 progress_callback=progress_callback,
                 batch_ready_callback=batch_ready_callback,
             )
-            for video in new_videos
-        ]
+            results.append(result)
+            self._remove_completed_inbox_video(video)
+        return results
+
+    def _remove_completed_inbox_video(self, video_path: Path) -> None:
+        """Delete only a successfully processed direct inbox file; all extracted frames remain."""
+        try:
+            video_path.resolve().relative_to(self.workspace.inbox_dir.resolve())
+        except ValueError:
+            return
+        if video_path.is_file():
+            video_path.unlink()
 
     def _has_completed_skill_package(self, video_path: Path) -> bool:
         source = self.workspace.repository.source_for_path(video_path)

@@ -12,6 +12,8 @@ from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -47,6 +49,30 @@ from ..services.keypoint_settings_service import (
     preset_for,
 )
 from ..services.pipeline_service import DatasetPipeline
+from ..services.sampling_settings_service import (
+    DEFAULT_SAMPLE_INTERVAL_SECONDS,
+    MAX_SAMPLE_INTERVAL_SECONDS,
+    MIN_SAMPLE_INTERVAL_SECONDS,
+    SamplingSettingsService,
+)
+
+
+_CODEX_STATUS_LABELS = {
+    AnnotationStatus.ACCEPT.value: "接受预标注",
+    AnnotationStatus.CORRECTED.value: "已提出修正",
+    AnnotationStatus.NEEDS_HUMAN_REVIEW.value: "需要人工复核",
+    AnnotationStatus.REJECT_FRAME.value: "建议舍弃此帧",
+}
+
+
+def codex_review_text(proposal: dict | None) -> str:
+    """Return the human-facing status and rationale from an imported Codex proposal."""
+    if not proposal:
+        return "当前帧没有 Codex 判断。"
+    status = str(proposal.get("status", ""))
+    status_label = _CODEX_STATUS_LABELS.get(status, status or "未提供状态")
+    reason = str(proposal.get("reason") or "").strip() or "未提供文字说明。"
+    return f"状态：{status_label}\n评论：{reason}"
 
 
 class InboxWorker(QThread):
@@ -55,10 +81,18 @@ class InboxWorker(QThread):
     progress = pyqtSignal(str, int, int)
     batch_ready = pyqtSignal(object)
 
-    def __init__(self, workspace_path: str, model_path: str, *, settle_seconds: float = 10.0) -> None:
+    def __init__(
+        self,
+        workspace_path: str,
+        model_path: str,
+        *,
+        sample_fps: float,
+        settle_seconds: float = 10.0,
+    ) -> None:
         super().__init__()
         self.workspace_path = workspace_path
         self.model_path = model_path
+        self.sample_fps = sample_fps
         self.settle_seconds = settle_seconds
 
     def run(self) -> None:
@@ -66,6 +100,7 @@ class InboxWorker(QThread):
             workspace = DatasetWorkspace(self.workspace_path)
             results = DatasetPipeline(workspace).process_inbox(
                 model_path=self.model_path,
+                sample_fps=self.sample_fps,
                 min_age_seconds=self.settle_seconds,
                 progress_callback=self.progress.emit,
                 batch_ready_callback=self.batch_ready.emit,
@@ -135,12 +170,58 @@ class PoseCanvas(QLabel):
                     point_x, point_y = self._drag_override
                 px, py = point_x * rendered_width, point_y * rendered_height
                 painter.drawEllipse(int(px - radius), int(py - radius), radius * 2, radius * 2)
+                # Show labels only for the top, draggable annotation. Drawing them for
+                # YOLO, Codex, and manual layers at once makes overlapping points unreadable.
+                if annotation is self._editable_annotation:
+                    self._draw_point_label(painter, name, px, py, radius, rendered_width, rendered_height)
+                    painter.setPen(QPen(color, 2))
         painter.end()
         pixmap = QPixmap.fromImage(rendered)
         self.setText("")
         self.setPixmap(pixmap)
         x, y = (self.width() - pixmap.width()) / 2, (self.height() - pixmap.height()) / 2
         self._drawn_rect = (x, y, pixmap.width(), pixmap.height())
+
+    @staticmethod
+    def _draw_point_label(
+        painter: QPainter,
+        name: str,
+        point_x: float,
+        point_y: float,
+        radius: int,
+        image_width: int,
+        image_height: int,
+    ) -> None:
+        """Draw a left/right label with a leader line, keeping it inside the image."""
+        metrics = painter.fontMetrics()
+        bounds = metrics.boundingRect(name)
+        padding = 3
+        leader_length = 30
+        place_on_left = name.startswith("left_")
+        desired_x = (
+            int(point_x - radius - leader_length - bounds.width())
+            if place_on_left
+            else int(point_x + radius + leader_length)
+        )
+        label_x = min(max(padding, desired_x), max(padding, image_width - bounds.width() - padding))
+        label_y = min(
+            max(bounds.height() + padding, int(point_y - radius - 4)),
+            max(bounds.height() + padding, image_height - padding),
+        )
+        label_center_y = label_y + bounds.top() + bounds.height() / 2
+        leader_end_x = label_x + bounds.width() + padding if place_on_left else label_x - padding
+        leader_start_x = point_x - radius if place_on_left else point_x + radius
+        painter.setPen(QPen(QColor("#dce0e6"), 1))
+        painter.drawLine(int(leader_start_x), int(point_y), int(leader_end_x), int(label_center_y))
+        painter.fillRect(
+            label_x - padding,
+            label_y + bounds.top() - 2,
+            bounds.width() + padding * 2,
+            bounds.height() + 4,
+            QColor(18, 20, 24, 210),
+        )
+        painter.setPen(QPen(QColor("#f7f8fa"), 1))
+        painter.drawText(label_x, label_y, name)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if event.button() is not Qt.MouseButton.LeftButton or self._drawn_rect is None:
@@ -229,6 +310,7 @@ class DesktopWindow(QMainWindow):
         self.workspace_edit.editingFinished.connect(self._workspace_changed)
         self._refresh_models()
         self._load_keypoint_settings()
+        self._load_sampling_settings()
         self._load_codex_prompt_settings()
         self._set_lamp("idle", "等待启动")
         self.auto_import_timer.start()
@@ -247,7 +329,8 @@ class DesktopWindow(QMainWindow):
             "工程目录用于保存本次数据集的所有本地工作文件。\n\n"
             "请把原始视频放进：工程目录/inbox/\n\n"
             "frames、prelabels、review_batches 和 human_review 都由程序自动创建和管理；"
-            "请不要手动把视频放进这些目录。"
+            "请不要手动把视频放进这些目录。\n\n"
+            "视频完成自动处理后会从 inbox 删除以节省空间；抽取帧和审核数据会保留。"
         )
         workspace_help.setAccessibleName("工程目录使用说明")
         workspace_help.setFixedWidth(28)
@@ -317,7 +400,15 @@ class DesktopWindow(QMainWindow):
         left_layout = QVBoxLayout(left)
         self.human_frames = QListWidget()
         self.human_frames.currentItemChanged.connect(self._load_human_frame)
-        left_layout.addWidget(QLabel("待人工审核帧"))
+        human_header = QHBoxLayout()
+        human_header.addWidget(QLabel("待人工审核帧"))
+        human_header.addStretch()
+        history_button = QPushButton("历史")
+        history_button.setFixedWidth(58)
+        history_button.setToolTip("查看已完成审核帧，并可将其中一帧撤回到待审核列表。")
+        history_button.clicked.connect(self._show_human_history)
+        human_header.addWidget(history_button)
+        left_layout.addLayout(human_header)
         left_layout.addWidget(self.human_frames, 1)
         splitter.addWidget(left)
         right = QWidget()
@@ -327,7 +418,16 @@ class DesktopWindow(QMainWindow):
         right_layout.addWidget(self.canvas, 1)
         self.frame_status = QLabel("选择一帧后可审核")
         right_layout.addWidget(self.frame_status)
-        right_layout.addWidget(QLabel("直接拖动可见关键点（优先 Codex 建议）；松开后点击“保存手动点位”提交。"))
+        right_layout.addWidget(QLabel("Codex 判断"))
+        self.codex_review = QPlainTextEdit()
+        self.codex_review.setReadOnly(True)
+        self.codex_review.setPlainText("选择一帧后显示 Codex 的判断和评论。")
+        self.codex_review.setMinimumHeight(64)
+        self.codex_review.setMaximumHeight(96)
+        self.codex_review.setStyleSheet("background: #252932; color: #e4e7eb;")
+        self.codex_review.setAccessibleName("Codex 判断与评论")
+        right_layout.addWidget(self.codex_review)
+        right_layout.addWidget(QLabel("可拖动点以引导线显示名称（left_* 在左、right_* 在右）；松开后点击“保存手动点位”提交。"))
         actions = QHBoxLayout()
         for label, action in (
             ("接受 Codex 建议", "accept_proposal"),
@@ -344,7 +444,7 @@ class DesktopWindow(QMainWindow):
         splitter.addWidget(right)
         splitter.setSizes([300, 900])
         layout.addWidget(splitter, 1)
-        layout.addWidget(QLabel("每次确认只处理当前帧：最终结果写入 exports/final_review，当前帧的过程副本随即清理。"))
+        layout.addWidget(QLabel("每次确认只处理当前帧：最终结果写入 exports/final_review，当前帧的过程副本随即清理；“历史”仅保留最近 5 条撤回快照。"))
         return panel
 
     def _build_keypoint_settings_tab(self) -> QWidget:
@@ -419,6 +519,40 @@ class DesktopWindow(QMainWindow):
         prompt_layout.addLayout(prompt_actions)
         self.codex_prompt_section.setVisible(False)
         layout.addWidget(self.codex_prompt_section, 1)
+        self.sampling_section_toggle = QToolButton()
+        self.sampling_section_toggle.setText("视频抽帧设置")
+        self.sampling_section_toggle.setCheckable(True)
+        self.sampling_section_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.sampling_section_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.sampling_section_toggle.toggled.connect(self._toggle_sampling_section)
+        layout.addWidget(self.sampling_section_toggle)
+        self.sampling_section = QWidget()
+        sampling_layout = QVBoxLayout(self.sampling_section)
+        sampling_layout.setContentsMargins(18, 0, 0, 0)
+        sampling_layout.addWidget(QLabel(
+            "抽帧越密，YOLO 处理、磁盘占用和待审核数量越大。默认每 2 秒抽取一帧；"
+            "10 分钟视频约为 300 张原始帧。"
+        ))
+        sampling_row = QHBoxLayout()
+        sampling_row.addWidget(QLabel("抽帧间隔"))
+        self.sampling_interval = QDoubleSpinBox()
+        self.sampling_interval.setRange(MIN_SAMPLE_INTERVAL_SECONDS, MAX_SAMPLE_INTERVAL_SECONDS)
+        self.sampling_interval.setDecimals(2)
+        self.sampling_interval.setSingleStep(0.5)
+        self.sampling_interval.setSuffix(" 秒 / 帧")
+        self.sampling_interval.setValue(DEFAULT_SAMPLE_INTERVAL_SECONDS)
+        self.sampling_interval.setToolTip("例如：2 秒 / 帧表示每 2 秒保存一张视频帧。")
+        sampling_row.addWidget(self.sampling_interval)
+        sampling_row.addStretch()
+        sampling_layout.addLayout(sampling_row)
+        save_sampling = QPushButton("保存抽帧设置")
+        save_sampling.clicked.connect(self._save_sampling_settings)
+        sampling_layout.addWidget(save_sampling)
+        sampling_layout.addWidget(QLabel(
+            "仅影响之后新放入 inbox 的视频；已经抽取的帧保持不变，避免意外删除审核过程。"
+        ))
+        self.sampling_section.setVisible(False)
+        layout.addWidget(self.sampling_section)
         layout.addStretch()
         self._updating_keypoint_settings = False
         return panel
@@ -435,6 +569,12 @@ class DesktopWindow(QMainWindow):
             Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
         )
 
+    def _toggle_sampling_section(self, expanded: bool) -> None:
+        self.sampling_section.setVisible(expanded)
+        self.sampling_section_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+
     def _workspace(self) -> DatasetWorkspace:
         return DatasetWorkspace(self.workspace_edit.text())
 
@@ -444,6 +584,7 @@ class DesktopWindow(QMainWindow):
     def _workspace_changed(self) -> None:
         self._refresh_models()
         self._load_keypoint_settings()
+        self._load_sampling_settings()
         self._load_codex_prompt_settings()
 
     def _load_codex_prompt_settings(self) -> None:
@@ -491,6 +632,24 @@ class DesktopWindow(QMainWindow):
             QMessageBox.warning(self, "关键点设置无效", str(exc))
             return
         self._set_keypoint_choices(settings.selected_keypoints, settings.preset)
+
+    def _load_sampling_settings(self) -> None:
+        if not hasattr(self, "sampling_interval"):
+            return
+        try:
+            settings = SamplingSettingsService(self._workspace()).load()
+        except ValueError as exc:
+            QMessageBox.warning(self, "抽帧设置无效", str(exc))
+            return
+        self.sampling_interval.setValue(settings.sample_interval_seconds)
+
+    def _save_sampling_settings(self) -> None:
+        settings = SamplingSettingsService(self._workspace()).save(self.sampling_interval.value())
+        self.sampling_interval.setValue(settings.sample_interval_seconds)
+        self.process_log.addItem(
+            f"抽帧设置已保存：每 {settings.sample_interval_seconds:g} 秒一帧（约 {settings.sample_fps:.2f} FPS）；"
+            "仅影响后续新视频。"
+        )
 
     def _set_keypoint_choices(self, selected_keypoints: tuple[str, ...], preset: str) -> None:
         self._updating_keypoint_settings = True
@@ -590,7 +749,12 @@ class DesktopWindow(QMainWindow):
     def _poll_inbox(self) -> None:
         if not self.monitor_enabled or self.worker is not None:
             return
-        self.worker = InboxWorker(self.workspace_edit.text(), self._selected_model())
+        try:
+            sample_fps = SamplingSettingsService(self._workspace()).load().sample_fps
+        except ValueError as exc:
+            self._set_lamp("error", f"抽帧设置无效：{exc}")
+            return
+        self.worker = InboxWorker(self.workspace_edit.text(), self._selected_model(), sample_fps=sample_fps)
         self.worker.completed.connect(self._inbox_completed)
         self.worker.failed.connect(self._inbox_failed)
         self.worker.progress.connect(self._inbox_progress)
@@ -811,6 +975,69 @@ class DesktopWindow(QMainWindow):
             self.canvas.setPixmap(QPixmap())
             self.canvas.setText("没有待人工审核的帧")
             self.frame_status.setText("当前没有待人工审核的帧")
+            self.codex_review.setPlainText("当前没有待人工审核的帧。")
+
+    def _show_human_history(self) -> None:
+        service = HumanReviewService(self._workspace())
+        history = service.completed_history()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("人工审核历史")
+        dialog.resize(680, 440)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("仅保留最近 5 条撤回历史。撤回会移除该帧当前导出结果并重新放回待人工审核列表；训练结果本身不会因历史过期而删除。"))
+        entries = QListWidget()
+        for item in history:
+            reason = item.reason or "无补充说明"
+            display = (
+                f"{item.frame_id}\n"
+                f"{item.status.value} · {item.completed_at.astimezone().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"{reason}"
+            )
+            row = QListWidgetItem(display)
+            row.setData(Qt.ItemDataRole.UserRole, str(item.history_path))
+            entries.addItem(row)
+        if not history:
+            entries.addItem("暂无已完成的人工审核帧。")
+            entries.setEnabled(False)
+        layout.addWidget(entries, 1)
+        actions = QHBoxLayout()
+        undo_button = QPushButton("撤回选中帧")
+        undo_button.setEnabled(bool(history))
+        close_button = QPushButton("关闭")
+        actions.addWidget(undo_button)
+        actions.addStretch()
+        actions.addWidget(close_button)
+        layout.addLayout(actions)
+        close_button.clicked.connect(dialog.reject)
+
+        def undo_selected() -> None:
+            selected = entries.currentItem()
+            if selected is None:
+                QMessageBox.information(dialog, "选择帧", "请先选择需要撤回的已完成帧。")
+                return
+            history_path = str(selected.data(Qt.ItemDataRole.UserRole))
+            frame_id = next(item.frame_id for item in history if str(item.history_path) == history_path)
+            confirmation = QMessageBox.question(
+                dialog,
+                "撤回人工审核",
+                f"将 {frame_id} 撤回到待人工审核列表？\n\n"
+                "当前导出的图片、标签和最终 JSON 会移除，但历史版本仍保留。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirmation is not QMessageBox.StandardButton.Yes:
+                return
+            try:
+                result = service.undo(history_path)
+            except Exception as exc:
+                QMessageBox.critical(dialog, "撤回失败", str(exc))
+                return
+            dialog.accept()
+            self.process_log.addItem(f"已撤回人工审核：{result.frame_id} → {result.package_directory.name}")
+            self._refresh_human_packages()
+
+        undo_button.clicked.connect(undo_selected)
+        dialog.exec()
 
     def _load_human_frame(self, current: QListWidgetItem | None, _previous: QListWidgetItem | None) -> None:
         if current is None:
@@ -861,6 +1088,7 @@ class DesktopWindow(QMainWindow):
         else:
             summary = "待人工确认"
         self.frame_status.setText(f"{self.current_frame['frame_id']} · {summary}")
+        self.codex_review.setPlainText(codex_review_text(proposal))
 
     def _current_package_keypoints(self) -> tuple[str, ...]:
         if self.current_manifest and self.current_manifest.get("selected_keypoints"):

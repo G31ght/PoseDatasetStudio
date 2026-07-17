@@ -38,7 +38,7 @@ PYTHONPATH=src .venv/bin/python -m pose_dataset_studio.cli watch-inbox \
   --workspace workspace --model /path/to/yolo26x-pose.pt
 ```
 
-It waits ten seconds after a video was last modified (avoiding half-copied files), processes each new video once, and creates three separate local stages:
+It waits ten seconds after a video was last modified (avoiding half-copied files), processes each new video once, and creates three separate local stages. After the pipeline succeeds, it removes the original inbox video to save space; extracted frames remain available for review and export.
 
 ```text
 workspace/yolo_precheck/<source-id>/       sampled frames + YOLO labels
@@ -59,6 +59,8 @@ The imported result is saved as an append-only `codex_proposal`; source YOLO lab
 
 Human review is a flat per-frame queue rather than a batch workflow. Confirming a frame writes its immutable final revision and training-ready image/label pair to `exports/final_review/`, then removes that frame's human-review and Codex-batch working copies. When the final frame from a Codex batch is confirmed, the remaining batch directory is removed automatically. The original `frames/` archive and SQLite history remain available for traceability.
 
+The **历史** button in human review keeps the five most recent undo snapshots. Undoing one returns it to the review queue and removes only its current final export; expiry of an undo snapshot never removes confirmed training data.
+
 ## Desktop workflow
 
 The desktop window stays open while it watches only the immediate contents of `workspace/inbox/` every five seconds. It does not recursively scan frames, review batches, or unrelated files. Its status light becomes green when a video is ready for Codex review.
@@ -67,6 +69,8 @@ The desktop window stays open while it watches only the immediate contents of `w
 PYTHONPATH=src .venv/bin/python -m pose_dataset_studio.cli desktop \
   --workspace workspace --model /path/to/yolo26x-pose.pt
 ```
+
+The desktop workflow samples one frame every two seconds by default. Change **设置 → 视频抽帧设置** before placing a new video in `inbox/`; the setting applies only to newly processed videos, so existing review work is never re-extracted or removed.
 
 Place local YOLO pose `.pt` weights in `models/yolo/` (see [`models/README.md`](models/README.md)). Model weights are deliberately not versioned or uploaded with this project. The model selector discovers only the project `models/` directory and the selected workspace's `models/` directory; it never searches the whole disk. **Choose file** can be used for a model stored elsewhere.
 

@@ -82,6 +82,18 @@ class CodexTaskServiceTest(unittest.TestCase):
             self.assertIn("left_shoulder", prompt)
             self.assertIn("right_knee", prompt)
 
+    def test_default_prompt_requires_an_independent_correction_when_evidence_is_clear(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            batch = Path(temp_dir) / "batch"
+            batch.mkdir()
+            (batch / "manifest.json").write_text(json.dumps({"batch_id": "batch-a", "frames": []}), encoding="utf-8")
+
+            prompt = CodexTaskService().prepare_prompt(batch)
+
+            self.assertIn("独立定位", prompt)
+            self.assertIn("prelabels 只是初稿", prompt)
+            self.assertIn("必须 corrected", prompt)
+
     def test_workspace_prompt_template_can_be_customized_with_safe_placeholders(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir) / "workspace"
@@ -120,4 +132,4 @@ class CodexTaskServiceTest(unittest.TestCase):
             prompt = CodexTaskService().prepare_prompt(batch)
 
             self.assertIn("YOLO 漏检批次", prompt)
-            self.assertIn("从零写 normalized bbox", prompt)
+            self.assertIn("从零写 normalized bbox 与所选点", prompt)

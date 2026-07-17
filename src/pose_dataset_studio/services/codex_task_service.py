@@ -32,20 +32,23 @@ class CodexTaskService:
     MISS_PROMPT_FILE = "codex_miss_prompt.txt"
     MISS_RECOVERY_REVIEW = "yolo_miss_recovery"
     DEFAULT_PROMPT_TEMPLATE = (
-        "使用 $review-pose-labels 审核本地批次：{batch_directory}\n"
+        "使用 $review-pose-labels 审核批次：{batch_directory}\n"
         "{keypoint_instruction}"
-        "以 prelabels 为基准；不确定不猜，标记 needs_human_review 或 v=0。\n"
-        "每帧完成写 {output_directory}/<frame_id>.json：{\"frame_id\":\"<frame_id>\",\"status\":\"...\"}。\n"
-        "全部完成写 {output_directory}/corrections.json：完整 correction manifest（batch_id、normalized_0_1、coco17）；"
-        "只改所选点，改动/拒绝写短 reason。勿改输入。"
+        "先仅凭图像独立定位所选点，再逐点对照 prelabels；prelabels 只是初稿，不是答案。\n"
+        "若视觉依据充分且你不同意 YOLO，必须 corrected，并在 points 写你认为正确的坐标和简短 reason；"
+        "不要仅转人工复核。\n"
+        "原标注合理则 accept；只有位置或左右归属无法可靠判断时才 needs_human_review 或 v=0；不猜。\n"
+        "逐帧写 {output_directory}/<frame_id>.json：{\"frame_id\":\"<frame_id>\",\"status\":\"...\"}。\n"
+        "完成后写 {output_directory}/corrections.json（完整 manifest：batch_id、normalized_0_1、coco17）。"
+        "仅改所选点；变更或拒绝写简短 reason；勿改输入。"
     )
     DEFAULT_MISS_PROMPT_TEMPLATE = (
         "使用 $review-pose-labels 审核 YOLO 漏检批次：{batch_directory}\n"
         "{keypoint_instruction}"
-        "图中无人或无法可靠标注则 reject_frame；有人则 corrected，并从零写 normalized bbox 与所选点，不猜测。\n"
-        "每帧都必须给决定，并写 {output_directory}/<frame_id>.json：{\"frame_id\":\"<frame_id>\",\"status\":\"...\"}。\n"
-        "全部完成写 {output_directory}/corrections.json：完整 correction manifest（batch_id、normalized_0_1、coco17）；"
-        "漏检帧的 corrected 必须含 bbox。勿改输入。"
+        "每帧：无人或所选点无法可靠定位则 reject_frame；否则 corrected，并从零写 normalized bbox 与所选点；不猜测。\n"
+        "逐帧写 {output_directory}/<frame_id>.json：{\"frame_id\":\"<frame_id>\",\"status\":\"...\"}。\n"
+        "完成后写 {output_directory}/corrections.json（完整 manifest：batch_id、normalized_0_1、coco17）。"
+        "corrected 必含 bbox；勿改输入。"
     )
 
     @classmethod

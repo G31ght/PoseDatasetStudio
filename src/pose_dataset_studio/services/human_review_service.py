@@ -6,12 +6,14 @@ import json
 import os
 import shutil
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from ..domain.annotations import AnnotationRevision, AnnotationStatus, FrameAnnotation, Keypoint, RevisionKind
-from ..domain.serialization import revision_to_dict
+from ..domain.serialization import annotation_to_dict, revision_from_dict, revision_to_dict
 from .import_service import DatasetWorkspace
+from .keypoint_settings_service import KeypointSettingsService
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,23 @@ class HumanDecisionResult:
     annotation: FrameAnnotation
     final_directory: Path
     package_completed: bool
+
+
+@dataclass(frozen=True)
+class HumanHistoryItem:
+    """One retained undo snapshot, separate from the final training export."""
+
+    frame_id: str
+    status: AnnotationStatus
+    reason: str | None
+    completed_at: datetime
+    history_path: Path
+
+
+@dataclass(frozen=True)
+class HumanUndoResult:
+    frame_id: str
+    package_directory: Path
 
 
 class HumanReviewService:
@@ -102,7 +121,10 @@ class HumanReviewService:
             parent_revision_id=parent.revision_id,
         )
         self.workspace.repository.append_revision(revision)
-        final_directory = self._write_final_artifacts(frame, revision)
+        final_directory = self._write_final_artifacts(
+            frame, revision, selected_keypoints=manifest.get("selected_keypoints")
+        )
+        self._record_history_snapshot(revision.annotation.frame_id)
         package_completed = self._remove_completed_frame(package_directory, manifest, frame_id)
         return HumanDecisionResult(revision.revision_id, annotation, final_directory, package_completed)
 
@@ -116,11 +138,135 @@ class HumanReviewService:
         revision = self.workspace.repository.revision(frame["human_final_revision_id"])
         if revision is None or revision.kind is not RevisionKind.HUMAN_FINAL:
             raise ValueError(f"Frame {frame_id} refers to an unavailable human final revision")
-        final_directory = self._write_final_artifacts(frame, revision)
+        final_directory = self._write_final_artifacts(
+            frame, revision, selected_keypoints=manifest.get("selected_keypoints")
+        )
+        self._record_history_snapshot(revision.annotation.frame_id)
         package_completed = self._remove_completed_frame(package_directory, manifest, frame_id)
         return HumanDecisionResult(revision.revision_id, revision.annotation, final_directory, package_completed)
 
-    def _write_final_artifacts(self, frame: dict, revision: AnnotationRevision) -> Path:
+    def completed_history(self) -> list[HumanHistoryItem]:
+        """Read at most five retained undo snapshots when the user opens history."""
+        items: list[HumanHistoryItem] = []
+        if not self.history_dir.is_dir():
+            return items
+        for path in self.history_dir.glob("*.json"):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                revision = revision_from_dict(payload["revision"])
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if revision.kind is not RevisionKind.HUMAN_FINAL:
+                continue
+            items.append(HumanHistoryItem(
+                frame_id=revision.annotation.frame_id,
+                status=revision.annotation.status,
+                reason=revision.annotation.reason,
+                completed_at=revision.created_at,
+                history_path=path,
+            ))
+        return sorted(items, key=lambda item: (item.completed_at, item.frame_id), reverse=True)
+
+    @property
+    def history_dir(self) -> Path:
+        return self.workspace.root / "human_review_history"
+
+    def undo(self, history_path: str | Path) -> HumanUndoResult:
+        """Restore one exported final frame to a fresh, single-frame human-review package."""
+        history_path = Path(history_path).expanduser().resolve()
+        if history_path.parent != self.history_dir.resolve():
+            raise ValueError("Can only undo a retained human-review history item")
+        try:
+            artifact = json.loads(history_path.read_text(encoding="utf-8"))
+            revision = revision_from_dict(artifact["revision"])
+        except FileNotFoundError as exc:
+            raise ValueError("This history item is no longer available") from exc
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid human-review history item: {exc}") from exc
+        frame_id = revision.annotation.frame_id
+        if revision.kind is not RevisionKind.HUMAN_FINAL:
+            raise ValueError(f"History item is not a human final: {frame_id}")
+        frame = self.workspace.repository.frame(frame_id)
+        if frame is None:
+            raise ValueError(f"Missing source frame for completed review: {frame_id}")
+        source_image = Path(frame.image_path)
+        if not source_image.is_file():
+            raise ValueError(f"Missing source image for completed review: {source_image}")
+        prelabel = self.workspace.repository.latest_revision(frame_id, RevisionKind.PRELABEL)
+        if prelabel is None:
+            raise ValueError(f"Missing YOLO prelabel history for completed review: {frame_id}")
+        proposal = self.workspace.repository.latest_revision(frame_id, RevisionKind.CODEX_PROPOSAL)
+        metadata = artifact.get("metadata") if isinstance(artifact.get("metadata"), dict) else {}
+        raw_keypoints = metadata.get("selected_keypoints")
+        selected_keypoints = (
+            [str(name) for name in raw_keypoints]
+            if isinstance(raw_keypoints, list) and raw_keypoints
+            else list(KeypointSettingsService(self.workspace).load().selected_keypoints)
+        )
+
+        directory = self.workspace.human_review_dir / f"history-{frame_id}-{uuid4().hex[:6]}"
+        images_dir = directory / "images"
+        images_dir.mkdir(parents=True)
+        image_name = source_image.name
+        _link_or_copy(source_image, images_dir / image_name)
+        manifest = {
+            "schema_version": 1,
+            "stage": "human_review",
+            "source_batch_id": "",
+            "coordinate_space": "normalized_0_1",
+            "keypoint_schema": "coco17",
+            "review_mode": metadata.get("review_mode", "yolo_prelabel"),
+            "yolo_status": metadata.get("yolo_status", "person_detected"),
+            "selected_keypoints": selected_keypoints,
+            "frames": [{
+                "frame_id": frame.frame_id,
+                "image": str(Path("images") / image_name),
+                "source_image": frame.image_path,
+                "timestamp_ms": frame.timestamp_ms,
+                "prelabel_revision_id": prelabel.revision_id,
+                "prelabel": annotation_to_dict(prelabel.annotation),
+                "codex_proposal_revision_id": proposal.revision_id if proposal is not None else None,
+                "codex_proposal": annotation_to_dict(proposal.annotation) if proposal is not None else None,
+                "review_mode": metadata.get("review_mode", "yolo_prelabel"),
+                "yolo_status": metadata.get("yolo_status", "person_detected"),
+            }],
+        }
+        (directory / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        self._remove_final_artifacts(frame_id, source_image.suffix)
+        history_path.unlink()
+        return HumanUndoResult(frame_id=frame_id, package_directory=directory)
+
+    def _record_history_snapshot(self, frame_id: str) -> None:
+        """Keep only the latest five explicit undo snapshots; never trim final training exports."""
+        artifact_path = self.workspace.final_review_dir / "annotations" / f"{frame_id}.json"
+        try:
+            artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+            revision = revision_from_dict(artifact["revision"])
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Cannot record human-review history for {frame_id}: {exc}") from exc
+        self.history_dir.mkdir(parents=True, exist_ok=True)
+        for path in self.history_dir.glob("*.json"):
+            try:
+                previous = revision_from_dict(json.loads(path.read_text(encoding="utf-8"))["revision"])
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if previous.annotation.frame_id == frame_id:
+                path.unlink()
+        history_path = self.history_dir / f"{revision.created_at.strftime('%Y%m%dT%H%M%S%f')}-{revision.revision_id}.json"
+        history_path.write_text(json.dumps(artifact, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        snapshots = sorted(self.history_dir.glob("*.json"), key=lambda path: path.name)
+        for path in snapshots[:-5]:
+            path.unlink()
+
+    def _write_final_artifacts(
+        self,
+        frame: dict,
+        revision: AnnotationRevision,
+        *,
+        selected_keypoints: list[str] | None = None,
+    ) -> Path:
         """Materialize only the confirmed result; intermediate review copies are disposable."""
         final_directory = self.workspace.final_review_dir
         annotations_dir = final_directory / "annotations"
@@ -130,6 +276,9 @@ class HumanReviewService:
             "metadata": {
                 "review_mode": frame.get("review_mode", "yolo_prelabel"),
                 "yolo_status": frame.get("yolo_status", "person_detected"),
+                "selected_keypoints": selected_keypoints or list(
+                    KeypointSettingsService(self.workspace).load().selected_keypoints
+                ),
             },
         }
         (annotations_dir / f"{revision.annotation.frame_id}.json").write_text(
@@ -156,6 +305,17 @@ class HumanReviewService:
             revision.annotation.yolo_line() + "\n", encoding="utf-8"
         )
         return final_directory
+
+    def _remove_final_artifacts(self, frame_id: str, suffix: str) -> None:
+        final_directory = self.workspace.final_review_dir
+        for path in (
+            final_directory / "annotations" / f"{frame_id}.json",
+            final_directory / "images" / f"{frame_id}{suffix.lower()}",
+            final_directory / "labels" / f"{frame_id}.txt",
+            final_directory / "rejected" / f"{frame_id}.json",
+        ):
+            if path.is_file():
+                path.unlink()
 
     def _remove_completed_frame(self, package_directory: Path, manifest: dict, frame_id: str) -> bool:
         frame = next(item for item in manifest["frames"] if item["frame_id"] == frame_id)
